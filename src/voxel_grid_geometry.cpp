@@ -7,7 +7,6 @@ void VoxelGridGeometry::initializeFromMapSize(const Eigen::Vector3d& map_min_bou
                                               const Eigen::Vector3d& map_size,
                                               double resolution)
 {
-  min_boundary_ = map_min_boundary;
   map_size_ = map_size;
   resolution_ = resolution;
   resolution_inv_ = 1.0 / resolution_;
@@ -17,24 +16,33 @@ void VoxelGridGeometry::initializeFromMapSize(const Eigen::Vector3d& map_min_bou
     voxel_num_(i) = std::ceil(map_size_(i) / resolution_);
   }
 
-  max_boundary_ = min_boundary_ + map_size_;
+  setMapBoundariesFromMinBoundary(map_min_boundary);
 }
 
 void VoxelGridGeometry::initializeFromVoxelCounts(const Eigen::Vector3d& map_min_boundary,
                                                   const Eigen::Vector3i& voxel_counts,
                                                   double resolution)
 {
-  min_boundary_ = map_min_boundary;
   voxel_num_ = voxel_counts;
   resolution_ = resolution;
   resolution_inv_ = 1.0 / resolution_;
   map_size_ = voxel_num_.cast<double>() * resolution_;
-  max_boundary_ = min_boundary_ + map_size_;
+  setMapBoundariesFromMinBoundary(map_min_boundary);
 }
 
 void VoxelGridGeometry::setMapBoundariesFromMinBoundary(const Eigen::Vector3d& map_min_boundary)
 {
-  min_boundary_ = map_min_boundary;
+  grid_origin_ = map_min_boundary;
+  window_offset_voxels_.setZero();
+  min_boundary_ = grid_origin_;
+  max_boundary_ = min_boundary_ + map_size_;
+}
+
+void VoxelGridGeometry::moveWindowInWholeVoxels(const Eigen::Vector3d& center_position)
+{
+  const Eigen::Vector3d initial_center = grid_origin_ + map_size_ * 0.5;
+  window_offset_voxels_ = ((center_position - initial_center) / resolution_).array().round();
+  min_boundary_ = grid_origin_ + window_offset_voxels_ * resolution_;
   max_boundary_ = min_boundary_ + map_size_;
 }
 
@@ -42,7 +50,9 @@ void VoxelGridGeometry::positionToIndexUnchecked(const Eigen::Vector3d& position
 {
   for (int i = 0; i < 3; ++i)
   {
-    index(i) = std::floor((position(i) - min_boundary_(i)) * resolution_inv_);
+    // 先按固定格线落格，再减整格偏移，避免窗口移动时格线上的点因舍入误差换格。
+    const double world_index = std::floor((position(i) - grid_origin_(i)) * resolution_inv_);
+    index(i) = static_cast<int>(world_index - window_offset_voxels_(i));
   }
 }
 
@@ -50,7 +60,7 @@ void VoxelGridGeometry::indexToPositionUnchecked(const Eigen::Vector3i& index, E
 {
   for (int i = 0; i < 3; ++i)
   {
-    position(i) = (index(i) + 0.5) * resolution_ + min_boundary_(i);
+    position(i) = (index(i) + window_offset_voxels_(i) + 0.5) * resolution_ + grid_origin_(i);
   }
 }
 

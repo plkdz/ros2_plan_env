@@ -32,10 +32,17 @@ public:
                                  double resolution);
 
   /**
-   * @brief 按新的地图最小角点重设地图边界，最大边界由 map_min_boundary + map_size_ 得到。
+   * @brief 以新的地图下界重设格线基准、清零窗口偏移并更新上下界。
    * @param map_min_boundary 输入新的地图最小边界角点，世界坐标。
    */
   void setMapBoundariesFromMinBoundary(const Eigen::Vector3d& map_min_boundary);
+
+  /**
+   * @brief 从初始窗口按整格平移，使窗口中心尽量靠近指定位置。
+   * @param center_position 期望的窗口中心，世界坐标 (m)。
+   * @note 使用格线基准、地图尺寸和分辨率，更新窗口偏移及上下界，不移动占据数据。
+   */
+  void moveWindowInWholeVoxels(const Eigen::Vector3d& center_position);
 
   /**
    * @brief 将世界坐标转换为体素索引，不检查输入坐标是否在地图内。
@@ -161,6 +168,10 @@ private:
   /// 单个体素的边长，单位为米。
   double resolution_{0.0};
 
+  /// 初始窗口的下界 (m)。滚动时保持不变，世界坐标始终按这组格线划分。
+  Eigen::Vector3d grid_origin_{Eigen::Vector3d::Zero()};
+  /// 当前窗口相对初始窗口的整格偏移。用浮点数保存整数值，转为局部索引后再转 int。
+  Eigen::Vector3d window_offset_voxels_{Eigen::Vector3d::Zero()};
   /// 地图有效范围的最小世界坐标，对应体素索引 (0, 0, 0) 的最小角点，单位为米。
   Eigen::Vector3d min_boundary_{Eigen::Vector3d::Zero()};
   /// 地图有效范围的最大世界坐标，等于 min_boundary_ + map_size_。

@@ -1,6 +1,7 @@
 # plan_env
 
-`plan_env` 提供 planner 使用的局部滚动占据地图。当前实现已经删除深度相机、OpenCV、message_filters、log-odds 和 raycast 路线，只保留点云/激光雷达输入路线。
+`plan_env` 根据里程计和点云更新局部滚动占据地图，提供障碍膨胀、占据查询和边界显示。
+默认采用[整格滚动](#滚动地图与局部更新区)，地图窗口随传感器移动，世界坐标系中的格线保持固定。
 
 ## 文件结构
 
@@ -27,9 +28,13 @@ src/
 
 主要接口：
 
-- `initializeFromMapSize(map_min_boundary, map_size, resolution)`：按物理尺寸初始化地图几何，适合 `GridMap` 这类由配置参数给出地图尺寸的场景。
-- `initializeFromVoxelCounts(map_min_boundary, voxel_counts, resolution)`：按体素数量初始化地图几何，适合 A* 局部搜索窗口这类节点池尺寸已确定的场景。
-- `setMapBoundariesFromMinBoundary(map_min_boundary)`：按新的最小边界移动滚动地图窗口，同时更新最大边界。
+- `initializeFromMapSize(map_min_boundary, map_size, resolution)`
+  按物理尺寸初始化地图几何，各轴体素数向上取整。
+- `initializeFromVoxelCounts(map_min_boundary, voxel_counts, resolution)`
+  按体素数量初始化地图几何，适用于网格数量已知的局部搜索窗口。
+- `setMapBoundariesFromMinBoundary(map_min_boundary)`：重设格线基准和上下界，清零窗口偏移。
+- `moveWindowInWholeVoxels(center_position)`：保持格线不动，按整格平移窗口，
+  使窗口中心尽量靠近指定的世界坐标。调用方负责更新窗口内的占据数据。
 - `positionToIndexUnchecked(position, index)`：世界坐标转体素索引，不检查坐标是否在地图内。
 - `indexToPositionUnchecked(index, position)`：体素索引转体素中心世界坐标，不检查索引是否在地图内。
 - `addressUnchecked(index)` / `addressUnchecked(x, y, z)`：三维索引转一维 buffer 地址，不检查索引是否在地图内。
@@ -65,7 +70,8 @@ src/
 - `getInflatedOccupancy(buffer_index/position)`：查询膨胀占据，越界返回 `-1`。
 - `isInflatedOccupied(index)`：按体素索引判断是否膨胀占据。
 - `inflatePoint(center_index, inflation_step, inflated_indices)`：生成统一步数的立方体膨胀索引。
-- `inflatePoint(center_index, xy_inflation_step, z_inflation_step, inflated_indices)`：生成 xy/z 分离步数的长方体膨胀索引。
+- `inflatePoint()` 的四参数重载用 `xy_inflation_step` 和 `z_inflation_step`
+  分别指定水平和竖直膨胀步数，生成长方体内的体素索引。
 
 ## GridMap
 
@@ -89,10 +95,14 @@ BinaryInflationLayer binary_inflation_layer_;
 - `getRollingMapSize()`：获取滚动地图 buffer 在 x/y/z 方向上的物理尺寸。
 - `getRollingMapMinBoundary()`：获取当前滚动地图最小世界坐标边界。
 - `getRollingMapMaxBoundary()`：获取当前滚动地图最大世界坐标边界。
-- `hasUpdatedLocalMap()`：判断是否已经收到里程计和点云，并完成过一次有效局部膨胀占据地图更新。测试节点或规划节点需要等地图真正可查询时，应使用该接口，而不是只等原始点云 topic 到达。
-- `isPointWithinCurrentLocalUpdateRange(point)`：判断世界坐标点是否位于当前传感器位置加减 `grid_map/local_update_half_range_*` 构成的局部更新方框内。未收到里程计时返回 `false`。
+- `hasUpdatedLocalMap()` 判断是否收到里程计和点云，并完成过一次局部地图边界更新。
+  需要查询地图时先检查此项，单独收到点云无法保证膨胀层已经就绪。
+- `isPointWithinCurrentLocalUpdateRange(point)` 判断世界坐标点是否落在局部更新区内。
+  范围由当前传感器位置与 `grid_map/local_update_half_range_*` 决定。
+  未收到里程计时返回 `false`。
 
-`grid_map.h` 的类声明顺序按对外阅读优先级维护：`public` 查询和初始化接口在前，`private` 回调/更新/发布辅助函数在中间，最后集中放置 `private` 成员变量。这样阅读头文件时可以先看到外部契约，再看到内部流程，最后确认对象持有的状态。
+阅读 `grid_map.h` 时，先看公开的初始化与查询接口，再看私有的回调、更新和发布函数。
+文件末尾列出了这些函数共用的配置与运行时状态。
 
 ## 点云建图路线
 
@@ -101,15 +111,18 @@ BinaryInflationLayer binary_inflation_layer_;
 1. `odometryCallback()` 更新当前传感器位置。
 2. `pointCloudCallback()` 接收 `grid_map/cloud` 点云。
 3. `mergeRecentPointClouds()` 缓存并合并最近若干帧点云。
-4. `preparePointCloudLocalMap()` 根据当前位姿更新滚动地图边界，并清空局部二值占据区域。
-5. `collectUniqueRawOccupiedVoxelsFromPointCloud()` 从点云生成去重后的原始占据体素；合并点云中超出当前局部更新半范围的历史点不会继续写回地图。
+4. `preparePointCloudLocalMap()` 移动滚动窗口，以传感器实测位置为中心清空局部占据数据。
+5. `collectUniqueRawOccupiedVoxelsFromPointCloud()` 过滤非有限点、近机点和局部更新区外的点，
+   再按体素索引去重。历史点和当前帧的点使用同一套过滤条件。
 6. `inflateRawOccupiedVoxels()` 对原始占据体素执行 xy/z 分离膨胀。
 7. `updatePointCloudLocalBounds()` 更新本轮局部发布边界。
-8. 按 `grid_map/use_virtual_rolling_floor` 和 `grid_map/use_virtual_rolling_ceiling` 分别选择是否在滚动地图边界添加虚拟地板和天花板。
-9. `publishInflatedOccupancyMap()` 发布最终膨胀占据点云。
-10. `publishMapBoundaryMarkers()` 发布滚动地图边界和局部更新半范围边界。
+8. `grid_map/use_virtual_rolling_floor` 和 `grid_map/use_virtual_rolling_ceiling`
+   分别控制是否在滚动地图的底层和顶层添加虚拟障碍。
 
-点云路线会过滤非有限点，并跳过距离传感器过近的点。当前近距离自过滤阈值仍是代码中的固定值 `0.3 m`。
+可视化定时器独立发布两类数据。
+
+- `publishInflatedOccupancyMap()` 发布膨胀占据点云。
+- `publishMapBoundaryMarkers()` 发布滚动窗口和局部更新区的边框。
 
 ## ROS 接口
 
@@ -121,17 +134,17 @@ BinaryInflationLayer binary_inflation_layer_;
 ### 发布
 
 - `grid_map/occupancy_inflate`：膨胀后二值占据点云，是 planner 应关注的输出。
-- `grid_map/boundary_markers`：`visualization_msgs::msg::MarkerArray`，包含两个 `LINE_LIST` 边框：
-  - `rolling_map_size`：当前滚动地图 buffer 的真实边界，来自 `VoxelGridGeometry::getMinBoundary()/getMaxBoundary()`。
-  - `local_update_half_range`：当前传感器位置加减 `grid_map/local_update_half_range_*` 得到的局部清空和点云接收范围。
-
-当前不再订阅 `grid_map/depth`、`grid_map/pose` 或 `/vins_estimator/extrinsic`，也不再发布未膨胀概率占据 topic `grid_map/occupancy`。
+- `grid_map/boundary_markers` 发布 `visualization_msgs::msg::MarkerArray`，
+  包含两个 `LINE_LIST` 边框。
+  - `rolling_map_size` 是滚动窗口边界，收到首帧有效点云前显示初始边界。
+  - `local_update_half_range` 是以最新传感器位置为中心的局部更新区。
 
 ## 关键参数
 
 地图几何：
 
-- `grid_map/resolution`
+- `grid_map/resolution` 为体素边长（m）。
+- `grid_map/use_whole_voxel_rolling`：启动时选择[滚动方式](#滚动地图与局部更新区)，默认开启。
 - `grid_map/rolling_map_size_x`：滚动地图 x 方向全边长，单位为米。
 - `grid_map/rolling_map_size_y`：滚动地图 y 方向全边长，单位为米。
 - `grid_map/rolling_map_size_z`：滚动地图 z 方向全边长，单位为米。
@@ -147,33 +160,60 @@ BinaryInflationLayer binary_inflation_layer_;
 
 膨胀占据点云发布：
 
-- `grid_map/min_published_z_meters` / `grid_map/max_published_z_meters`：发布膨胀占据点云的 z 坐标下限和上限。
+- `grid_map/min_published_z_meters` 和 `grid_map/max_published_z_meters`
+  分别指定膨胀占据点云的发布高度下限和上限（m）。
+
+## 滚动地图与局部更新区
+
+**蓝框**表示地图可查询的范围，三轴全长由 `grid_map/rolling_map_size_*` 决定。
+启动参数 `grid_map/use_whole_voxel_rolling` 控制蓝框移动方式。
+下表中的传感器位置取自本次有效点云更新时已收到的最新里程计。
+
+| 开关 | 蓝框中心 | 静止障碍点在世界系中的格子 |
+| --- | --- | --- |
+| `true` | 按整格移动，每轴距传感器最多半格 | 格线固定，点始终落在同一个格子里 |
+| `false` | 与传感器位置重合 | 格线随传感器移动，点可能换格 |
+
+整格模式以初始地图下界为格线基准。初始地图以世界原点为中心，各轴下界为负半长。
+将传感器相对初始中心的位移除以 `grid_map/resolution`，逐轴取最近整数，
+恰好半格时向远离初始中心的方向取整。查点时先按固定基准算格号，
+再减去窗口的整格偏移，得到数组索引。
+
+**橙框**决定哪些点参与本轮建图。两种模式都以传感器实测位置为中心，
+各轴半长为 `grid_map/local_update_half_range_*`。即使蓝框未移动，
+有效点云仍会触发局部清空、落格和膨胀。点云缓存、近机过滤或可见范围变化时，
+同一格的占据状态仍可能改变。
 
 ## 设计注意事项
 
 - `VoxelGridGeometry` 是共享几何对象，两个占据层内部保存的是指向它的指针。调用方必须保证几何对象生命周期长于占据层。
-- `VoxelGridGeometry` 也可以作为非地图占据层的局部几何结构使用，例如 `AStar` 用它表达自己的局部搜索窗口；这种用法只复用几何转换，不代表 A* 绑定到 `GridMap` 的完整地图边界。
-- `AStar` 初始化时直接从 `GridMap::getVoxelNum()` 读取节点池尺寸，搜索时使用 `GridMap::getResolution()`，使 A* 搜索窗口的物理边长和 `GridMap` 滚动地图 buffer 一致。
-- 物理边长一致不代表覆盖范围一致：A* 搜索窗口通常按搜索起终点中点居中，而 `GridMap` 滚动地图窗口按当前传感器位置移动。
-- 滚动地图移动的是 `min_boundary/max_boundary`，不是地图中心变量。地图中心由当前传感器位置和地图尺寸推导。
-- `getRollingMapMinBoundary()` / `getRollingMapMaxBoundary()` 返回的就是当前 `VoxelGridGeometry` 中已经同步的世界坐标边界，可用于规划侧检查点是否位于当前 rolling map buffer 内。
-- 滚动地图的 x/y/z 边界均随当前传感器位置居中移动；每个方向的边长由对应的 `grid_map/rolling_map_size_*` 参数确定。
-- `grid_map/local_update_half_range_*` 是半边长，不是全边长。实际局部更新边框尺寸是该参数的两倍，中心为当前传感器位置。
-- `isPointWithinCurrentLocalUpdateRange(point)` 是规划侧判断目标点是否仍在当前局部更新方框内的只读接口。它和 `getRollingMapMinBoundary()` / `getRollingMapMaxBoundary()` 的 rolling map buffer 判断不同：前者以当前传感器位置和 `local_update_half_range_*` 为边界，后者以滚动地图物理 buffer 为边界。
-- `hasUpdatedLocalMap()` 是规划侧或手动测试节点的 readiness 判断接口。它要求 `GridMap` 已经收到里程计、收到点云，并完成过一次局部地图边界更新；只收到原始点云不代表膨胀占据层已经可用。
-- 局部更新半范围同时是本轮点云接收范围。即使 `mergeRecentPointClouds()` 合并了最近若干帧点云，范围外的历史点云也会被过滤，不会在局部清空后重新写回占据层。
-- `getInflatedOccupancy()` 是规划侧最直接的查询入口，语义是膨胀障碍查询，不是原始障碍查询；返回值 `-1` 表示查询点超出 `GridMap` 当前覆盖范围。非有限查询坐标会在 `VoxelGridGeometry::isInMap(position)` 这一层被统一视为地图外，因此同样向上表现为 `-1`。A* 按 EGO-Planner 原始局部规划语义显式把 `-1` 当作不可通行，而不是未知可通行。
-- 因此局部目标可以超出当前传感器观测/更新范围，但不应超出 `GridMap` 滚动地图 buffer。若 A* 搜索段落在 buffer 外，查询会返回 `-1`，该区域会被局部 A* 当作占据区域。
-- `AStar::searchPath()` 会显式检查起点和终点是否位于当前 rolling map 边界内，并检查二者是否落在 A* 搜索窗口内部层；即使端点位于 A* 搜索窗口内，只要超出 `GridMap` 当前 rolling map 边界，也会直接返回失败并输出日志。
-- `path_searching_online_test_node` 内部会创建自己的 `GridMap`，直接订阅点云和里程计并发布测试专用的膨胀点云/边界 marker；运行该在线测试 launch 时不需要额外启动 `grid_map_standalone_node`。
-- 在线测试里的随机 goal 会检查 `getInflatedOccupancy(goal) == 0`；当前飞机位置来自 odom，若起点处在膨胀障碍、rolling map 边界或 A* 搜索窗口边界附近，A* 按端点前置条件返回失败是合理行为。
+- 局部搜索窗口可以单独使用 `VoxelGridGeometry`。即使两个窗口的体素数和分辨率一样，
+  它们的中心和覆盖范围也可以不同。
+- `getVoxelNum()` 给出各轴体素数，`getResolution()` 给出体素边长。
+  若窗口边长不是体素边长的整数倍，靠近上界的最外层体素只有一部分在蓝框内。
+- 用 `getRollingMapMinBoundary()` 和 `getRollingMapMaxBoundary()` 读取蓝框的实际世界坐标边界。
+  用 `isPointWithinCurrentLocalUpdateRange(point)` 判断点是否在橙框内。
+- `getInflatedOccupancy(position)` 返回 `1` 表示膨胀占据，`0` 表示空闲。
+  坐标超出蓝框或含非有限分量时返回 `-1`。调用方应区分地图外和图内空闲。
+- 目标点可以在橙框外。若需要检查整条路径的占据情况，应同时核对路径是否在蓝框内。
+  即使起终点都在蓝框内，绕障路径也可能离开蓝框。
+- 对齐到相同格线的两个窗口，边界仍可能不同。使用独立搜索窗口时，
+  除了检查地图覆盖范围，还要检查端点在搜索窗口中是否有足够的邻格。
+- 在节点中创建 `GridMap` 并调用 `initMap(node)` 即可接入点云和里程计。
+  该节点直接查询自身的地图，无需另起独立建图节点。
+- 只对目标点做空闲检查，无法保证来自里程计的起点也空闲。
+  判断起点是否被膨胀层覆盖时，直接查询起点的世界坐标。
 - 当前没有显式 mutex 或双 buffer。默认单线程 ROS spin 下回调顺序执行；如果未来使用多线程回调，需要重新审查地图清空、写入和查询之间的一致性。
 
 ## 作者与致谢
 
-当前 ROS2 版本的 `plan_env` 由 plkdz 重新设计和重写，主要实现包括 `GridMap`、`VoxelGridGeometry`、`BinaryOccupancyLayer` 和 `BinaryInflationLayer`。
+当前 ROS 2 版本的 `plan_env` 由 plkdz 重新设计和重写，主要实现包括 `GridMap`、
+`VoxelGridGeometry`、`BinaryOccupancyLayer` 和 `BinaryInflationLayer`。
 
-本包最早参考 EGO-Planner 中 `plan_env` 模块的规划侧地图接口语义，用于提供局部体素地图、膨胀占据查询和 ESDF-free 局部规划所需的地图访问能力。感谢 EGO-Planner 原始作者 Xin Zhou、Zhepei Wang、Hongkai Ye、Chao Xu、Fei Gao 对该类局部规划框架和开源实现的贡献。
+本包最早参考 EGO-Planner 中 `plan_env` 模块的规划侧地图接口语义，
+用于提供局部体素地图、膨胀占据查询和 ESDF-free 局部规划所需的地图访问能力。
+感谢 EGO-Planner 原始作者 Xin Zhou、Zhepei Wang、Hongkai Ye、Chao Xu、Fei Gao
+对该类局部规划框架和开源实现的贡献。
 
 ## License
 

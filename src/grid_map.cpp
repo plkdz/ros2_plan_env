@@ -165,6 +165,7 @@ void GridMap::initMap(const rclcpp::Node::SharedPtr &node)
   double voxel_resolution = -1.0;
 
   getOrDeclareParameter(node_, "grid_map/resolution", voxel_resolution, -1.0);
+  getOrDeclareParameter(node_, "grid_map/use_whole_voxel_rolling", mapping_parameters_.map_.use_whole_voxel_rolling_, true);
   getOrDeclareParameter(node_, "grid_map/rolling_map_size_x", rolling_map_size_x, -1.0);
   getOrDeclareParameter(node_, "grid_map/rolling_map_size_y", rolling_map_size_y, -1.0);
   getOrDeclareParameter(node_, "grid_map/rolling_map_size_z", rolling_map_size_z, -1.0);
@@ -205,16 +206,6 @@ void GridMap::initMap(const rclcpp::Node::SharedPtr &node)
   runtime_state_.mapping_status_.has_updated_local_bounds_ = false;
   runtime_state_.mapping_status_.has_odometry_ = false;
   runtime_state_.mapping_status_.has_point_cloud_ = false;
-}
-
-void GridMap::updateRollingMapBoundaries()
-{
-  const Eigen::Vector3d& rolling_map_size_meters = voxel_grid_geometry_.getMapSize();
-  const Eigen::Vector3d rolling_map_min_boundary(
-      runtime_state_.sensor_pose_.sensor_position_(0) - rolling_map_size_meters(0) / 2.0,
-      runtime_state_.sensor_pose_.sensor_position_(1) - rolling_map_size_meters(1) / 2.0,
-      runtime_state_.sensor_pose_.sensor_position_(2) - rolling_map_size_meters(2) / 2.0);
-  voxel_grid_geometry_.setMapBoundariesFromMinBoundary(rolling_map_min_boundary);
 }
 
 void GridMap::clearBinaryOccupancyRegion(const Eigen::Vector3d& min_position,
@@ -271,9 +262,15 @@ bool GridMap::isPointCloudUpdateReady(const pcl::PointCloud<pcl::PointXYZ> &merg
 
 void GridMap::preparePointCloudLocalMap()
 {
-  updateRollingMapBoundaries();
-  clearBinaryOccupancyRegion(runtime_state_.sensor_pose_.sensor_position_ - mapping_parameters_.map_.local_update_half_range_meters_,
-                             runtime_state_.sensor_pose_.sensor_position_ + mapping_parameters_.map_.local_update_half_range_meters_);
+  const Eigen::Vector3d &sensor_position = runtime_state_.sensor_pose_.sensor_position_;
+  if (mapping_parameters_.map_.use_whole_voxel_rolling_)
+    voxel_grid_geometry_.moveWindowInWholeVoxels(sensor_position);
+  else
+    voxel_grid_geometry_.setMapBoundariesFromMinBoundary(sensor_position - voxel_grid_geometry_.getMapSize() * 0.5);
+
+  // 开关只控制蓝框，橙框始终跟随传感器实测位置。
+  clearBinaryOccupancyRegion(sensor_position - mapping_parameters_.map_.local_update_half_range_meters_,
+                             sensor_position + mapping_parameters_.map_.local_update_half_range_meters_);
 }
 
 bool GridMap::isFinitePointCloudPoint(const pcl::PointXYZ &point) const

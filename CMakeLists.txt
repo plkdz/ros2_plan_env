@@ -72,4 +72,11 @@ ament_export_dependencies(
   Eigen3
 )
 
+if(BUILD_TESTING)
+  enable_testing()
+  add_executable(check_rolling_grid test/check_rolling_grid.cpp)
+  target_link_libraries(check_rolling_grid plan_env)
+  add_test(NAME check_rolling_grid COMMAND check_rolling_grid)
+endif()
+
 ament_package()

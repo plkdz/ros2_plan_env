@@ -17,6 +17,7 @@
 
 struct MapGeometryParameters
 {
+  bool use_whole_voxel_rolling_; // 开启时窗口按整格移动，关闭时窗口中心连续跟随传感器。
   Eigen::Vector3d local_update_half_range_meters_; // 局部更新范围的半边长，单位为米。
   std::string frame_id_; // 地图点云发布和输入点云期望使用的坐标系名称。
 };
@@ -176,13 +177,6 @@ public:
 
 private:
   /**
-   * @brief 根据当前传感器位置重设滚动地图边界。
-   * @note 输入来自 runtime_state_.sensor_pose_.sensor_position_ 和 mapping_parameters_.map_。
-   * @note 修改 voxel_grid_geometry_ 的 min_boundary 和 max_boundary。
-   */
-  void updateRollingMapBoundaries();
-
-  /**
    * @brief 清空指定世界坐标区域内的二值占据缓存。
    * @param min_position 输入清空区域的世界坐标最小角点，单位为米。
    * @param max_position 输入清空区域的世界坐标最大角点，单位为米。
@@ -217,7 +211,7 @@ private:
   bool isPointCloudUpdateReady(const pcl::PointCloud<pcl::PointXYZ> &merged_point_cloud) const;
 
   /**
-   * @brief 根据当前位姿准备点云路线的滚动地图边界和局部二值清空区域。
+   * @brief 按配置移动地图窗口，以传感器实测位置为中心清空局部占据数据。
    * @note 读取 runtime_state_.sensor_pose_ 和 mapping_parameters_.map_。
    * @note 修改 voxel_grid_geometry_、raw_binary_occupancy_layer_ 和 binary_inflation_layer_。
    */
