@@ -77,6 +77,11 @@ if(BUILD_TESTING)
   add_executable(check_rolling_grid test/check_rolling_grid.cpp)
   target_link_libraries(check_rolling_grid plan_env)
   add_test(NAME check_rolling_grid COMMAND check_rolling_grid)
+
+  add_executable(check_fixed_boundaries test/check_fixed_boundaries.cpp)
+  ament_target_dependencies(check_fixed_boundaries rclcpp nav_msgs sensor_msgs pcl_conversions)
+  target_link_libraries(check_fixed_boundaries plan_env)
+  add_test(NAME check_fixed_boundaries COMMAND check_fixed_boundaries)
 endif()
 
 ament_package()

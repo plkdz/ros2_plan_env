@@ -59,7 +59,8 @@ src/
 
 ### BinaryInflationLayer
 
-`BinaryInflationLayer` 保存最终膨胀后的二值障碍物，是外部 planner 主要查询的地图层。
+`BinaryInflationLayer` 保存点云膨胀结果和滚动边界。
+查询时用 `GridMap::getInflatedOccupancy()` 取得包含[固定高度边界](#固定高度与滚动边界)的结果。
 
 主要接口：
 
@@ -88,7 +89,8 @@ BinaryInflationLayer binary_inflation_layer_;
 外部主要使用的 C++ 接口：
 
 - `initMap(node)`：读取 ROS 参数，初始化地图、占据层、订阅器、发布器和定时器。
-- `getInflatedOccupancy(position)`：查询膨胀占据层，返回 `1/0/-1`。
+- `getInflatedOccupancy(position)` 合并固定高度边界和膨胀层的占据结果。
+  占据返回 `1`，空闲返回 `0`，地图外返回 `-1`。
 - `positionToVoxelCenterIfInMap(position, voxel_center)`：当世界坐标位于当前滚动地图内时，返回该点所在体素的中心世界坐标。
 - `getResolution()`：获取体素分辨率。
 - `getVoxelNum()`：获取滚动地图 buffer 在 x/y/z 方向上的体素数量。
@@ -116,8 +118,10 @@ BinaryInflationLayer binary_inflation_layer_;
    再按体素索引去重。历史点和当前帧的点使用同一套过滤条件。
 6. `inflateRawOccupiedVoxels()` 对原始占据体素执行 xy/z 分离膨胀。
 7. `updatePointCloudLocalBounds()` 更新本轮局部发布边界。
-8. `grid_map/use_virtual_rolling_floor` 和 `grid_map/use_virtual_rolling_ceiling`
-   分别控制是否在滚动地图的底层和顶层添加虚拟障碍。
+8. 依次添加滚动地板、滚动天花板、固定地板和固定天花板。
+   每个入口先检查[对应开关](#固定高度与滚动边界)。
+   滚动边界在本轮局部水平范围内标记窗口最底层或最顶层。
+   固定边界按世界高度更新整个窗口的占据层范围。
 
 可视化定时器独立发布两类数据。
 
@@ -133,7 +137,8 @@ BinaryInflationLayer binary_inflation_layer_;
 
 ### 发布
 
-- `grid_map/occupancy_inflate`：膨胀后二值占据点云，是 planner 应关注的输出。
+- `grid_map/occupancy_inflate` 显示膨胀占据点云。固定边界覆盖整个滚动窗口的水平范围，
+  点云障碍和滚动边界只在本轮局部发布范围内显示。
 - `grid_map/boundary_markers` 发布 `visualization_msgs::msg::MarkerArray`，
   包含两个 `LINE_LIST` 边框。
   - `rolling_map_size` 是滚动窗口边界，收到首帧有效点云前显示初始边界。
@@ -161,7 +166,31 @@ BinaryInflationLayer binary_inflation_layer_;
 膨胀占据点云发布：
 
 - `grid_map/min_published_z_meters` 和 `grid_map/max_published_z_meters`
-  分别指定膨胀占据点云的发布高度下限和上限（m）。
+  分别指定膨胀占据点云的发布高度下限和上限（m）。显示裁剪不影响占据查询。
+
+### 固定高度与滚动边界
+
+需要限定世界系中的飞行高度时，使用固定边界。两个开关默认关闭，可分别启用。
+
+下表中的参数均以 `grid_map/` 为前缀。表面高度是 `grid_map/frame_id` 中的 Z 坐标。
+
+| 边界 | 开关 | 表面高度（m） |
+| --- | --- | --- |
+| 地板 | `use_virtual_fixed_floor` | `virtual_fixed_floor_height` |
+| 天花板 | `use_virtual_fixed_ceiling` | `virtual_fixed_ceiling_height` |
+
+启用的表面高度必须有限。两面同时启用时，地板须低于天花板。
+地板所在层及以下各层、天花板所在层及以上各层均算占据。
+地板向上、天花板向下再膨胀若干层，层数与点云相同，
+由 `grid_map/z_obstacle_inflation_meters` 除以 `grid_map/resolution` 后向上取整。
+两侧膨胀区相接或重叠时，中间没有空闲层。
+
+固定边界不依赖点云能否看到表面。窗口移动时，`GridMap` 用同一世界高度重新计算表面所在层。
+在连续滚动模式下，格线移动会改变表面在格内的位置。窗口外仍返回 `-1`。
+
+若只想标记滚动窗口的最底层或最顶层，用 `grid_map/use_virtual_rolling_floor`
+或 `grid_map/use_virtual_rolling_ceiling`。这两层随窗口升降，只覆盖本轮局部发布范围的
+水平投影。两类边界可以同时启用，任一边界占据的格子都算占据。
 
 ## 滚动地图与局部更新区
 

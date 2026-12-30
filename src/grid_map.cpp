@@ -1,8 +1,10 @@
 #include "plan_env/grid_map.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <functional>
+#include <stdexcept>
 #include <geometry_msgs/msg/point.hpp>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -98,7 +100,10 @@ visualization_msgs::msg::Marker makeBoundingBoxMarker(const std::string& frame_i
 
 int GridMap::getInflatedOccupancy(const Eigen::Vector3d& position) const
 {
-  return binary_inflation_layer_.getInflatedOccupancy(position);
+  Eigen::Vector3i index;
+  if (!voxel_grid_geometry_.positionToIndexIfInMap(position, index)) return -1;
+  if (isFixedBoundaryLayer(index.z())) return 1;
+  return binary_inflation_layer_.getInflatedOccupancy(voxel_grid_geometry_.addressUnchecked(index));
 }
 
 bool GridMap::positionToVoxelCenterIfInMap(const Eigen::Vector3d& position,
@@ -176,6 +181,19 @@ void GridMap::initMap(const rclcpp::Node::SharedPtr &node)
   getOrDeclareParameter(node_, "grid_map/z_obstacle_inflation_meters", mapping_parameters_.inflation_.z_obstacle_inflation_meters_, 0.35);
   getOrDeclareParameter(node_, "grid_map/use_virtual_rolling_floor", mapping_parameters_.virtual_rolling_boundaries_.use_virtual_rolling_floor_, false);
   getOrDeclareParameter(node_, "grid_map/use_virtual_rolling_ceiling", mapping_parameters_.virtual_rolling_boundaries_.use_virtual_rolling_ceiling_, false);
+  auto &fixed_boundaries = mapping_parameters_.virtual_fixed_boundaries_;
+  getOrDeclareParameter(node_, "grid_map/use_virtual_fixed_floor", fixed_boundaries.use_virtual_fixed_floor_, false);
+  getOrDeclareParameter(node_, "grid_map/virtual_fixed_floor_height", fixed_boundaries.virtual_fixed_floor_height_, 0.0);
+  getOrDeclareParameter(node_, "grid_map/use_virtual_fixed_ceiling", fixed_boundaries.use_virtual_fixed_ceiling_, false);
+  getOrDeclareParameter(node_, "grid_map/virtual_fixed_ceiling_height", fixed_boundaries.virtual_fixed_ceiling_height_, 3.0);
+  if (fixed_boundaries.use_virtual_fixed_floor_ && !std::isfinite(fixed_boundaries.virtual_fixed_floor_height_))
+    throw std::invalid_argument("grid_map/virtual_fixed_floor_height must be finite.");
+  if (fixed_boundaries.use_virtual_fixed_ceiling_ && !std::isfinite(fixed_boundaries.virtual_fixed_ceiling_height_))
+    throw std::invalid_argument("grid_map/virtual_fixed_ceiling_height must be finite.");
+  if (fixed_boundaries.use_virtual_fixed_floor_ && fixed_boundaries.use_virtual_fixed_ceiling_ &&
+      fixed_boundaries.virtual_fixed_floor_height_ >= fixed_boundaries.virtual_fixed_ceiling_height_)
+    throw std::invalid_argument("grid_map/virtual_fixed_floor_height must be below grid_map/virtual_fixed_ceiling_height.");
+
   getOrDeclareParameter(node_, "grid_map/min_published_z_meters", mapping_parameters_.publishing_.min_published_z_meters_, -0.1);
   getOrDeclareParameter(node_, "grid_map/max_published_z_meters", mapping_parameters_.publishing_.max_published_z_meters_, -0.1);
   getOrDeclareParameter(node_, "grid_map/frame_id", mapping_parameters_.map_.frame_id_, std::string("world"));
@@ -190,6 +208,12 @@ void GridMap::initMap(const rclcpp::Node::SharedPtr &node)
                                              voxel_resolution);
   raw_binary_occupancy_layer_.initialize(&voxel_grid_geometry_);
   binary_inflation_layer_.initialize(&voxel_grid_geometry_);
+
+  // 固定边界只依赖窗口几何。滚动边界等首帧点云确定局部水平范围后再写入。
+  fixed_floor_top_index_ = -1;
+  fixed_ceiling_bottom_index_ = voxel_grid_geometry_.getVoxelNum().z();
+  addVirtualFixedFloorToInflatedOccupancy();
+  addVirtualFixedCeilingToInflatedOccupancy();
 
   const auto default_qos = rclcpp::SystemDefaultsQoS();
   const auto sensor_qos = rclcpp::SensorDataQoS();
@@ -335,14 +359,19 @@ void GridMap::collectUniqueRawOccupiedVoxelsFromPointCloud(
   }
 }
 
+int GridMap::verticalInflationSteps() const
+{
+  return static_cast<int>(std::ceil(mapping_parameters_.inflation_.z_obstacle_inflation_meters_ /
+                                    voxel_grid_geometry_.getResolution()));
+}
+
 void GridMap::inflateRawOccupiedVoxels(const std::vector<Eigen::Vector3i> &raw_occupied_voxel_indices,
                                        Eigen::Vector3d &min_position,
                                        Eigen::Vector3d &max_position)
 {
   const int xy_inflation_step = std::ceil(mapping_parameters_.inflation_.xy_obstacle_inflation_meters_ /
                                           voxel_grid_geometry_.getResolution());
-  const int z_inflation_step = std::ceil(mapping_parameters_.inflation_.z_obstacle_inflation_meters_ /
-                                         voxel_grid_geometry_.getResolution());
+  const int z_inflation_step = verticalInflationSteps();
   std::vector<Eigen::Vector3i> inflated_indices((2 * xy_inflation_step + 1) *
                                                 (2 * xy_inflation_step + 1) *
                                                 (2 * z_inflation_step + 1));
@@ -416,46 +445,53 @@ void GridMap::updatePointCloudLocalBounds(const Eigen::Vector3d &min_position,
 
 void GridMap::addVirtualRollingFloorToInflatedOccupancy()
 {
-  if (!runtime_state_.mapping_status_.has_updated_local_bounds_)
-  {
-    return;
-  }
+  if (!mapping_parameters_.virtual_rolling_boundaries_.use_virtual_rolling_floor_) return;
 
-  const int floor_index_z = 0;
-  if (voxel_grid_geometry_.getVoxelNum()(2) <= floor_index_z)
-  {
-    return;
-  }
-
-  for (int x = runtime_state_.local_bounds_.min_voxel_index_(0); x <= runtime_state_.local_bounds_.max_voxel_index_(0); ++x)
-  {
-    for (int y = runtime_state_.local_bounds_.min_voxel_index_(1); y <= runtime_state_.local_bounds_.max_voxel_index_(1); ++y)
-    {
-      binary_inflation_layer_.setInflatedOccupancy(voxel_grid_geometry_.addressUnchecked(x, y, floor_index_z), 1);
-    }
-  }
+  markLocalLayerOccupied(0);
 }
 
 void GridMap::addVirtualRollingCeilingToInflatedOccupancy()
 {
-  if (!runtime_state_.mapping_status_.has_updated_local_bounds_)
-  {
-    return;
-  }
+  if (!mapping_parameters_.virtual_rolling_boundaries_.use_virtual_rolling_ceiling_) return;
 
-  const int ceiling_index_z = voxel_grid_geometry_.getVoxelNum()(2) - 1;
-  if (ceiling_index_z < 0)
-  {
-    return;
-  }
+  markLocalLayerOccupied(voxel_grid_geometry_.getVoxelNum().z() - 1);
+}
 
-  for (int x = runtime_state_.local_bounds_.min_voxel_index_(0); x <= runtime_state_.local_bounds_.max_voxel_index_(0); ++x)
-  {
-    for (int y = runtime_state_.local_bounds_.min_voxel_index_(1); y <= runtime_state_.local_bounds_.max_voxel_index_(1); ++y)
-    {
-      binary_inflation_layer_.setInflatedOccupancy(voxel_grid_geometry_.addressUnchecked(x, y, ceiling_index_z), 1);
-    }
-  }
+void GridMap::addVirtualFixedFloorToInflatedOccupancy()
+{
+  if (!mapping_parameters_.virtual_fixed_boundaries_.use_virtual_fixed_floor_) return;
+
+  fixed_floor_top_index_ = inflatedFixedBoundaryLayer(
+      mapping_parameters_.virtual_fixed_boundaries_.virtual_fixed_floor_height_, +verticalInflationSteps());
+}
+
+void GridMap::addVirtualFixedCeilingToInflatedOccupancy()
+{
+  if (!mapping_parameters_.virtual_fixed_boundaries_.use_virtual_fixed_ceiling_) return;
+
+  fixed_ceiling_bottom_index_ = inflatedFixedBoundaryLayer(
+      mapping_parameters_.virtual_fixed_boundaries_.virtual_fixed_ceiling_height_, -verticalInflationSteps());
+}
+
+void GridMap::markLocalLayerOccupied(int z_index)
+{
+  if (z_index < 0 || z_index >= voxel_grid_geometry_.getVoxelNum().z()) return;
+
+  const auto &local_bounds = runtime_state_.local_bounds_;
+  for (int x = local_bounds.min_voxel_index_.x(); x <= local_bounds.max_voxel_index_.x(); ++x)
+    for (int y = local_bounds.min_voxel_index_.y(); y <= local_bounds.max_voxel_index_.y(); ++y)
+      binary_inflation_layer_.setInflatedOccupancy(voxel_grid_geometry_.addressUnchecked(x, y, z_index), 1);
+}
+
+int GridMap::inflatedFixedBoundaryLayer(double surface_height, int layer_offset) const
+{
+  // 窗外的表面也可能膨胀进来。多留一格再裁剪，防止极远高度转整数时溢出。
+  const double margin = (std::abs(layer_offset) + 1) * voxel_grid_geometry_.getResolution();
+  Eigen::Vector3d surface = voxel_grid_geometry_.getMinBoundary();
+  surface.z() = std::clamp(surface_height, surface.z() - margin, voxel_grid_geometry_.getMaxBoundary().z() + margin);
+  Eigen::Vector3i index;
+  voxel_grid_geometry_.positionToIndexUnchecked(surface, index);
+  return index.z() + layer_offset;
 }
 
 void GridMap::pointCloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &current_point_cloud_message)
@@ -476,14 +512,11 @@ void GridMap::pointCloudCallback(const sensor_msgs::msg::PointCloud2::ConstShare
   Eigen::Vector3d max_position;
   updateBinaryOccupancyFromPointCloud(merged_point_cloud, min_position, max_position);
   updatePointCloudLocalBounds(min_position, max_position);
-  if (mapping_parameters_.virtual_rolling_boundaries_.use_virtual_rolling_floor_)
-  {
-    addVirtualRollingFloorToInflatedOccupancy();
-  }
-  if (mapping_parameters_.virtual_rolling_boundaries_.use_virtual_rolling_ceiling_)
-  {
-    addVirtualRollingCeilingToInflatedOccupancy();
-  }
+
+  addVirtualRollingFloorToInflatedOccupancy();
+  addVirtualRollingCeilingToInflatedOccupancy();
+  addVirtualFixedFloorToInflatedOccupancy();
+  addVirtualFixedCeilingToInflatedOccupancy();
 }
 
 void GridMap::publishInflatedOccupancyMap()
@@ -494,38 +527,49 @@ void GridMap::publishInflatedOccupancyMap()
     return;
   }
 
-  pcl::PointXYZ point;
   pcl::PointCloud<pcl::PointXYZ> cloud;
+  const auto inPublishedHeightRange = [this](double height) {
+    return height >= mapping_parameters_.publishing_.min_published_z_meters_ &&
+           height <= mapping_parameters_.publishing_.max_published_z_meters_;
+  };
 
-  Eigen::Vector3i min_cut = runtime_state_.local_bounds_.min_voxel_index_;
-  Eigen::Vector3i max_cut = runtime_state_.local_bounds_.max_voxel_index_;
-
-  min_cut = voxel_grid_geometry_.clampedIndex(min_cut);
-  max_cut = voxel_grid_geometry_.clampedIndex(max_cut);
-
-  for (int x = min_cut(0); x <= max_cut(0); ++x)
+  // 沿用局部点云的遍历顺序。与固定边界重合的层在下方按整层发布，避免重复。
+  const auto &min_cut = runtime_state_.local_bounds_.min_voxel_index_;
+  const auto &max_cut = runtime_state_.local_bounds_.max_voxel_index_;
+  Eigen::Vector3d position;
+  for (int x = min_cut.x(); x <= max_cut.x(); ++x)
   {
-    for (int y = min_cut(1); y <= max_cut(1); ++y)
+    for (int y = min_cut.y(); y <= max_cut.y(); ++y)
     {
-      for (int z = min_cut(2); z <= max_cut(2); ++z)
+      for (int z = min_cut.z(); z <= max_cut.z(); ++z)
       {
-        if (binary_inflation_layer_.getInflatedOccupancy(voxel_grid_geometry_.addressUnchecked(x, y, z)) == 0)
-        {
-          continue;
-        }
+        if (isFixedBoundaryLayer(z)) continue;
+        const int address = voxel_grid_geometry_.addressUnchecked(x, y, z);
+        if (binary_inflation_layer_.getInflatedOccupancy(address) == 0) continue;
 
-        Eigen::Vector3d position;
         voxel_grid_geometry_.indexToPositionUnchecked(Eigen::Vector3i(x, y, z), position);
-        if (position(2) < mapping_parameters_.publishing_.min_published_z_meters_ ||
-            position(2) > mapping_parameters_.publishing_.max_published_z_meters_)
-        {
-          continue;
-        }
+        if (inPublishedHeightRange(position.z()))
+          cloud.emplace_back(position.x(), position.y(), position.z());
+      }
+    }
+  }
 
-        point.x = position(0);
-        point.y = position(1);
-        point.z = position(2);
-        cloud.push_back(point);
+  // 固定边界覆盖整个蓝框。先按发布高度筛选层，再遍历这一层的水平范围。
+  const auto &voxel_count = voxel_grid_geometry_.getVoxelNum();
+  for (int z = 0; z < voxel_count.z(); ++z)
+  {
+    if (!isFixedBoundaryLayer(z)) continue;
+    voxel_grid_geometry_.indexToPositionUnchecked(Eigen::Vector3i(0, 0, z), position);
+    if (!inPublishedHeightRange(position.z())) continue;
+
+    for (int x = 0; x < voxel_count.x(); ++x)
+    {
+      for (int y = 0; y < voxel_count.y(); ++y)
+      {
+        voxel_grid_geometry_.indexToPositionUnchecked(Eigen::Vector3i(x, y, z), position);
+        // 末格可能只有一部分在蓝框内，格心在框外时跳过。
+        if (voxel_grid_geometry_.isInMap(position))
+          cloud.emplace_back(position.x(), position.y(), position.z());
       }
     }
   }
